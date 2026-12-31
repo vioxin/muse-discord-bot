@@ -300,6 +300,13 @@ async def voice_debug(request: web.Request) -> web.Response:
     if not authorized(request):
         return unauthorized()
     info: dict = {}
+    info["discord_py_version"] = discord.__version__
+    try:
+        import davey
+
+        info["davey_version"] = getattr(davey, "__version__", "unknown")
+    except Exception as exc:
+        info["davey_version"] = f"not installed: {exc}"
     # ffmpeg と libopus エンコーダの有無
     exe = ffmpeg_executable()
     info["ffmpeg"] = exe
@@ -349,6 +356,12 @@ async def voice_debug(request: web.Request) -> web.Response:
             "perm_speak": perms.speak,
             "conn_ip": getattr(conn, "ip", None),
             "conn_port": getattr(conn, "port", None),
+            "dave_session_ready": (
+                getattr(getattr(conn, "dave_session", None), "ready", None)
+                if conn is not None
+                else None
+            ),
+            "mode": getattr(conn, "mode", None),
         }
         # Discord ボイスサーバーへの IP discovery (UDP) が返るか
         ip = getattr(conn, "ip", None)
