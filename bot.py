@@ -3,24 +3,38 @@
 - Discord Gateway に常駐して、参加サーバーの全テキストチャンネルの
   メッセージをメモリに集める。
 - 小さな HTTP サーバーを内蔵し、Muse からの中継リクエストを受ける。
-    GET  /health   : 生存確認 (認証なし、GAS の wake 用)
-    GET  /messages : 集めたメッセージを返す (要 X-Relay-Key)
-                     ?clear=1 で返した分を消す
-    POST /send     : {"channel_id": "...", "content": "..."} を投稿
-                     (要 X-Relay-Key)
+    GET  /health        : 生存確認 (認証なし、GAS の wake 用)
+    GET  /messages      : 集めたメッセージを返す (要 X-Relay-Key)
+                          ?clear=1 で返した分を消す
+    POST /send          : {"channel_id": "...", "content": "..."} を投稿
+                          (要 X-Relay-Key)
+    GET  /channels      : テキスト/ボイスチャンネル一覧 (要 X-Relay-Key)
+    POST /voice/join    : {"channel_id": "..."} ボイチャに参加 (要 X-Relay-Key)
+    POST /voice/say     : {"text": "..."} 読み上げ (要 X-Relay-Key)
+    POST /voice/leave   : ボイチャから退出 (要 X-Relay-Key)
+    POST /voice/countdown:
+        {"channel_id": "...", "target_epoch": 1798729200}
+        target_epoch ちょうどに「あけましておめでとうございます！」が
+        始まるよう、10秒前から「10、9、…、1」を1秒間隔で読み上げる
+        (要 X-Relay-Key)
 - 環境変数: DISCORD_BOT_TOKEN, RELAY_KEY, PORT (Render が自動設定)
 """
 
 import asyncio
 import os
+import shutil
+import tempfile
+import time
 from collections import OrderedDict
 
 import discord
+import edge_tts
 from aiohttp import web
 
 TOKEN = os.environ["DISCORD_BOT_TOKEN"]
 RELAY_KEY = os.environ.get("RELAY_KEY", "")
 PORT = int(os.environ.get("PORT", "10000"))
+TTS_VOICE = os.environ.get("TTS_VOICE", "ja-JP-NanamiNeural")
 
 MAX_MESSAGES = 5000
 CATCHUP_LIMIT = 50
@@ -29,12 +43,28 @@ intents = discord.Intents.default()
 intents.guilds = True
 intents.messages = True
 intents.message_content = True
+intents.voice_states = True
 
 client = discord.Client(intents=intents)
 
 # message_id -> dict (挿入順 = おおよそ時系列)
 messages_by_id: "OrderedDict[str, dict]" = OrderedDict()
 catchup_done = False
+
+# ボイス再生の直列化用ロックと、カウントダウンのバックグラウンドタスク
+voice_lock = asyncio.Lock()
+countdown_task: "asyncio.Task | None" = None
+
+
+def ffmpeg_executable() -> str:
+    """ffmpeg のパス。Render の python runtime に無い場合に備え
+    imageio-ffmpeg 同梱バイナリへフォールバックする。"""
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    import imageio_ffmpeg
+
+    return imageio_ffmpeg.get_ffmpeg_exe()
 
 
 def store_message(message: discord.Message) -> None:
@@ -71,7 +101,7 @@ async def catchup() -> None:
 
 @client.event
 async def on_ready():
-    print(f"Logged in as {client.user}")
+    print(f"Logged in as {client.user}", flush=True)
     await catchup()
 
 
@@ -84,13 +114,25 @@ def authorized(request: web.Request) -> bool:
     return bool(RELAY_KEY) and request.headers.get("X-Relay-Key") == RELAY_KEY
 
 
+def unauthorized() -> web.Response:
+    return web.json_response({"ok": False, "error": "unauthorized"}, status=403)
+
+
 async def health(request: web.Request) -> web.Response:
-    return web.json_response({"ok": True, "bot": str(client.user) if client.user else None})
+    vc = client.voice_clients[0] if client.voice_clients else None
+    return web.json_response(
+        {
+            "ok": True,
+            "bot": str(client.user) if client.user else None,
+            "voice_channel": str(vc.channel.id) if vc and vc.channel else None,
+            "voice_connected": bool(vc and vc.is_connected()),
+        }
+    )
 
 
 async def get_messages(request: web.Request) -> web.Response:
     if not authorized(request):
-        return web.json_response({"ok": False, "error": "unauthorized"}, status=403)
+        return unauthorized()
     items = list(messages_by_id.values())
     if request.query.get("clear") == "1":
         messages_by_id.clear()
@@ -99,7 +141,7 @@ async def get_messages(request: web.Request) -> web.Response:
 
 async def send_message(request: web.Request) -> web.Response:
     if not authorized(request):
-        return web.json_response({"ok": False, "error": "unauthorized"}, status=403)
+        return unauthorized()
     try:
         data = await request.json()
         channel_id = int(data["channel_id"])
@@ -119,16 +161,211 @@ async def send_message(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, "message_id": str(sent.id)})
 
 
+async def list_channels(request: web.Request) -> web.Response:
+    if not authorized(request):
+        return unauthorized()
+    guilds = []
+    for guild in client.guilds:
+        channels = []
+        for channel in guild.channels:
+            if isinstance(channel, (discord.TextChannel, discord.VoiceChannel, discord.StageChannel)):
+                entry = {
+                    "id": str(channel.id),
+                    "name": channel.name,
+                    "type": str(channel.type),
+                    "position": channel.position,
+                }
+                if isinstance(channel, (discord.VoiceChannel, discord.StageChannel)):
+                    entry["members"] = [str(m) for m in channel.members]
+                channels.append(entry)
+        channels.sort(key=lambda c: c["position"])
+        guilds.append({"id": str(guild.id), "name": guild.name, "channels": channels})
+    return web.json_response({"ok": True, "guilds": guilds})
+
+
+async def resolve_voice_channel(channel_id: int):
+    channel = client.get_channel(channel_id)
+    if channel is None:
+        channel = await client.fetch_channel(channel_id)
+    if not isinstance(channel, (discord.VoiceChannel, discord.StageChannel)):
+        raise ValueError(f"not a voice channel: {channel!r}")
+    return channel
+
+
+async def join_voice(channel_id: int) -> discord.VoiceClient:
+    channel = await resolve_voice_channel(channel_id)
+    vc = discord.utils.get(client.voice_clients, guild=channel.guild)
+    if vc is not None and vc.is_connected():
+        if vc.channel.id != channel.id:
+            await vc.move_to(channel)
+        return vc
+    return await channel.connect(timeout=30.0, reconnect=True, self_deaf=True)
+
+
+async def voice_join(request: web.Request) -> web.Response:
+    if not authorized(request):
+        return unauthorized()
+    try:
+        data = await request.json()
+        channel_id = int(data["channel_id"])
+    except Exception:
+        return web.json_response({"ok": False, "error": "bad request"}, status=400)
+    try:
+        vc = await join_voice(channel_id)
+    except Exception as exc:
+        return web.json_response({"ok": False, "error": f"join failed: {exc}"}, status=502)
+    return web.json_response(
+        {"ok": True, "channel_id": str(vc.channel.id), "channel": vc.channel.name}
+    )
+
+
+async def synthesize(text: str, rate: str = "+0%") -> str:
+    """edge-tts で mp3 を生成して一時ファイルのパスを返す。"""
+    fd, path = tempfile.mkstemp(suffix=".mp3", prefix="tts-")
+    os.close(fd)
+    communicate = edge_tts.Communicate(text, TTS_VOICE, rate=rate)
+    await communicate.save(path)
+    if os.path.getsize(path) == 0:
+        raise RuntimeError("TTS produced empty audio")
+    return path
+
+
+async def play_file(vc: discord.VoiceClient, path: str, wait: bool = True) -> None:
+    # FFmpegOpusAudio は ffmpeg 側で opus エンコードするため、
+    # システムの libopus が無い環境 (Render 等) でも再生できる
+    # codec=None が libopus エンコード (codec="libopus" は copy 扱いになる罠)
+    source = discord.FFmpegOpusAudio(path, executable=ffmpeg_executable())
+    if vc.is_playing():
+        vc.stop()
+        await asyncio.sleep(0.1)
+    done = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def after(error):
+        if error:
+            print(f"voice playback error: {error}", flush=True)
+        loop.call_soon_threadsafe(done.set)
+
+    vc.play(source, after=after)
+    if wait:
+        await asyncio.wait_for(done.wait(), timeout=120)
+
+
+async def voice_say(request: web.Request) -> web.Response:
+    if not authorized(request):
+        return unauthorized()
+    try:
+        data = await request.json()
+        text = str(data["text"]).strip()[:500]
+        if not text:
+            raise ValueError("empty text")
+    except Exception:
+        return web.json_response({"ok": False, "error": "bad request"}, status=400)
+    if not client.voice_clients:
+        return web.json_response({"ok": False, "error": "not in a voice channel"}, status=409)
+    vc = client.voice_clients[0]
+    async with voice_lock:
+        path = None
+        try:
+            path = await synthesize(text)
+            await play_file(vc, path, wait=True)
+        except Exception as exc:
+            return web.json_response({"ok": False, "error": f"say failed: {exc}"}, status=502)
+        finally:
+            if path and os.path.exists(path):
+                os.unlink(path)
+    return web.json_response({"ok": True, "text": text})
+
+
+async def voice_leave(request: web.Request) -> web.Response:
+    if not authorized(request):
+        return unauthorized()
+    left = []
+    for vc in list(client.voice_clients):
+        left.append(str(vc.channel.id) if vc.channel else None)
+        try:
+            await vc.disconnect(force=True)
+        except Exception as exc:
+            print(f"voice disconnect error: {exc}", flush=True)
+    return web.json_response({"ok": True, "left": left})
+
+
+async def run_countdown(channel_id: int, target_epoch: float) -> None:
+    """target_epoch の10秒前から数字を読み上げ、ちょうどに新年のあいさつ。"""
+    greeting = "あけましておめでとうございます！2027年もよろしくお願いします！"
+    numbers = list(range(10, 0, -1))
+    paths: dict[str, str] = {}
+    try:
+        # 音声を事前生成 (数字は速めに読んで1秒に収める)
+        for n in numbers:
+            paths[str(n)] = await synthesize(f"{n}", rate="+30%")
+        paths["greeting"] = await synthesize(greeting)
+        vc = await join_voice(channel_id)
+        print(f"countdown scheduled: target={target_epoch} channel={channel_id}", flush=True)
+        schedule = [(target_epoch - n, paths[str(n)]) for n in numbers]
+        schedule.append((target_epoch, paths["greeting"]))
+        async with voice_lock:
+            for start_at, path in schedule:
+                delay = start_at - time.time()
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                elif delay < -0.9:
+                    continue  # 大きく遅れた数字は飛ばす
+                if not vc.is_connected():
+                    vc = await join_voice(channel_id)
+                await play_file(vc, path, wait=False)
+            # あいさつの再生完了を待つ
+            while vc.is_playing():
+                await asyncio.sleep(0.2)
+        print("countdown finished", flush=True)
+    except asyncio.CancelledError:
+        print("countdown cancelled", flush=True)
+        raise
+    except Exception as exc:
+        print(f"countdown failed: {exc}", flush=True)
+    finally:
+        for path in paths.values():
+            if os.path.exists(path):
+                os.unlink(path)
+
+
+async def voice_countdown(request: web.Request) -> web.Response:
+    global countdown_task
+    if not authorized(request):
+        return unauthorized()
+    try:
+        data = await request.json()
+        channel_id = int(data["channel_id"])
+        target_epoch = float(data["target_epoch"])
+    except Exception:
+        return web.json_response({"ok": False, "error": "bad request"}, status=400)
+    if target_epoch - time.time() < 3:
+        return web.json_response(
+            {"ok": False, "error": "target_epoch is too soon or in the past"}, status=400
+        )
+    if countdown_task is not None and not countdown_task.done():
+        countdown_task.cancel()
+    countdown_task = asyncio.create_task(run_countdown(channel_id, target_epoch))
+    return web.json_response(
+        {"ok": True, "scheduled": True, "channel_id": str(channel_id), "target_epoch": target_epoch}
+    )
+
+
 async def main() -> None:
     app = web.Application()
     app.router.add_get("/health", health)
     app.router.add_get("/messages", get_messages)
     app.router.add_post("/send", send_message)
+    app.router.add_get("/channels", list_channels)
+    app.router.add_post("/voice/join", voice_join)
+    app.router.add_post("/voice/say", voice_say)
+    app.router.add_post("/voice/leave", voice_leave)
+    app.router.add_post("/voice/countdown", voice_countdown)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", PORT)
     await site.start()
-    print(f"HTTP server listening on {PORT}")
+    print(f"HTTP server listening on {PORT}", flush=True)
     await client.start(TOKEN)
 
 

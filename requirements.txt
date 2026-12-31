@@ -1,2 +1,4 @@
-discord.py>=2.3,<3
+discord.py[voice]>=2.3,<3
 aiohttp>=3.9,<4
+edge-tts>=7,<8
+imageio-ffmpeg>=0.5,<1
