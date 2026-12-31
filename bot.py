@@ -351,14 +351,9 @@ async def voice_countdown(request: web.Request) -> web.Response:
     )
 
 
-ACTIVITY_HTML = """<!DOCTYPE html>
-<html lang="ja">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>年越しカウントダウン</title>
-<style>
-  html,body{margin:0;height:100%;background:#0b1026;color:#fff;
+# Discord アクティビティの CSP はインライン script/style をブロックするため、
+# CSS/JS は同一オリジンの別ファイルとして配信する
+ACTIVITY_CSS = """  html,body{margin:0;height:100%;background:#0b1026;color:#fff;
     font-family:"Hiragino Sans","Noto Sans JP",sans-serif;overflow:hidden}
   #fw{position:fixed;inset:0}
   #wrap{position:fixed;inset:0;display:flex;flex-direction:column;
@@ -369,17 +364,9 @@ ACTIVITY_HTML = """<!DOCTYPE html>
   #time.hot{color:#ffd54d;animation:pulse .5s infinite alternate}
   #msg{font-size:clamp(30px,8vw,84px);font-weight:800;color:#ffd54d;display:none}
   @keyframes pulse{from{transform:scale(1)}to{transform:scale(1.06)}}
-</style>
-</head>
-<body>
-<canvas id="fw"></canvas>
-<div id="wrap">
-  <div id="label">🎍 2027年まであと 🎍</div>
-  <div id="time">--:--:--</div>
-  <div id="msg">🎆 HAPPY NEW YEAR 🎆<br>あけましておめでとうございます！</div>
-</div>
-<script>
-(function(){
+"""
+
+ACTIVITY_JS = """(function(){
   // 2027-01-01 00:00 JST = 2026-12-31 15:00 UTC
   var target = Date.UTC(2026, 11, 31, 15, 0, 0);
   var timeEl = document.getElementById('time');
@@ -441,20 +428,52 @@ ACTIVITY_HTML = """<!DOCTYPE html>
     })();
   }
 })();
-</script>
+"""
+
+ACTIVITY_HTML = """<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>年越しカウントダウン</title>
+<link rel="stylesheet" href="/activity.css">
+</head>
+<body>
+<canvas id="fw"></canvas>
+<div id="wrap">
+  <div id="label">🎍 2027年まであと 🎍</div>
+  <div id="time">--:--:--</div>
+  <div id="msg">🎆 HAPPY NEW YEAR 🎆<br>あけましておめでとうございます！</div>
+</div>
+<script src="/activity.js"></script>
 </body>
 </html>
 """
 
 
 async def activity(request: web.Request) -> web.Response:
-    return web.Response(text=ACTIVITY_HTML, content_type="text/html")
+    return web.Response(text=ACTIVITY_HTML, content_type="text/html", charset="utf-8")
+
+
+async def activity_css(request: web.Request) -> web.Response:
+    return web.Response(text=ACTIVITY_CSS, content_type="text/css", charset="utf-8")
+
+
+async def activity_js(request: web.Request) -> web.Response:
+    return web.Response(
+        text=ACTIVITY_JS, content_type="application/javascript", charset="utf-8"
+    )
 
 
 async def main() -> None:
     app = web.Application()
     app.router.add_get("/health", health)
+    # アクティビティの URL Mapping は Target にホスト名のみ指定し、
+    # ルート "/" が読み込まれるため、ここでもページを返す
+    app.router.add_get("/", activity)
     app.router.add_get("/activity", activity)
+    app.router.add_get("/activity.css", activity_css)
+    app.router.add_get("/activity.js", activity_js)
     app.router.add_get("/messages", get_messages)
     app.router.add_post("/send", send_message)
     app.router.add_get("/channels", list_channels)
