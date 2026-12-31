@@ -201,8 +201,16 @@ async def join_voice(channel_id: int) -> discord.VoiceClient:
     if vc is not None and vc.is_connected():
         if vc.channel.id != channel.id:
             await vc.move_to(channel)
-        return vc
-    return await channel.connect(timeout=30.0, reconnect=True, self_deaf=True)
+    else:
+        vc = await channel.connect(timeout=30.0, reconnect=True, self_deaf=True)
+    # DAVE (音声E2EE) セッションが ready になる前に再生すると
+    # 未暗号化フレームとして捨てられ無音になるため、最大5秒待つ
+    for _ in range(50):
+        session = getattr(getattr(vc, "_connection", None), "dave_session", None)
+        if session is None or getattr(session, "ready", False):
+            break
+        await asyncio.sleep(0.1)
+    return vc
 
 
 async def voice_join(request: web.Request) -> web.Response:
