@@ -351,9 +351,110 @@ async def voice_countdown(request: web.Request) -> web.Response:
     )
 
 
+ACTIVITY_HTML = """<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>年越しカウントダウン</title>
+<style>
+  html,body{margin:0;height:100%;background:#0b1026;color:#fff;
+    font-family:"Hiragino Sans","Noto Sans JP",sans-serif;overflow:hidden}
+  #fw{position:fixed;inset:0}
+  #wrap{position:fixed;inset:0;display:flex;flex-direction:column;
+    align-items:center;justify-content:center;text-align:center;z-index:1}
+  #label{font-size:clamp(18px,4vw,34px);opacity:.85;letter-spacing:.2em}
+  #time{font-size:clamp(64px,16vw,180px);font-weight:800;
+    font-variant-numeric:tabular-nums;line-height:1.1}
+  #time.hot{color:#ffd54d;animation:pulse .5s infinite alternate}
+  #msg{font-size:clamp(30px,8vw,84px);font-weight:800;color:#ffd54d;display:none}
+  @keyframes pulse{from{transform:scale(1)}to{transform:scale(1.06)}}
+</style>
+</head>
+<body>
+<canvas id="fw"></canvas>
+<div id="wrap">
+  <div id="label">🎍 2027年まであと 🎍</div>
+  <div id="time">--:--:--</div>
+  <div id="msg">🎆 HAPPY NEW YEAR 🎆<br>あけましておめでとうございます！</div>
+</div>
+<script>
+(function(){
+  // 2027-01-01 00:00 JST = 2026-12-31 15:00 UTC
+  var target = Date.UTC(2026, 11, 31, 15, 0, 0);
+  var timeEl = document.getElementById('time');
+  var msgEl = document.getElementById('msg');
+  var labelEl = document.getElementById('label');
+  var done = false;
+  function pad(n){ return (n < 10 ? '0' : '') + n; }
+  function tick(){
+    var rest = target - Date.now();
+    if (rest <= 0) {
+      if (!done) {
+        done = true;
+        timeEl.style.display = 'none';
+        labelEl.style.display = 'none';
+        msgEl.style.display = 'block';
+        startFireworks();
+      }
+      return;
+    }
+    var s = Math.floor(rest / 1000);
+    var h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+    timeEl.textContent = pad(h) + ':' + pad(m) + ':' + pad(sec);
+    timeEl.className = rest <= 10000 ? 'hot' : '';
+    requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
+
+  function startFireworks(){
+    var cv = document.getElementById('fw'), ctx = cv.getContext('2d');
+    function resize(){ cv.width = innerWidth; cv.height = innerHeight; }
+    resize(); addEventListener('resize', resize);
+    var parts = [];
+    var colors = ['#ff5d5d','#ffd54d','#6dff8a','#5db9ff','#ff8ae2','#b28aff'];
+    function burst(){
+      var cx = cv.width * (0.15 + Math.random() * 0.7);
+      var cy = cv.height * (0.15 + Math.random() * 0.4);
+      var color = colors[Math.floor(Math.random() * colors.length)];
+      for (var i = 0; i < 80; i++) {
+        var a = Math.random() * Math.PI * 2, v = 1 + Math.random() * 5;
+        parts.push({x:cx, y:cy, vx:Math.cos(a)*v, vy:Math.sin(a)*v,
+                    life:50 + Math.random()*40, color:color});
+      }
+    }
+    burst();
+    setInterval(burst, 700);
+    (function draw(){
+      ctx.fillStyle = 'rgba(11,16,38,0.18)';
+      ctx.fillRect(0, 0, cv.width, cv.height);
+      parts = parts.filter(function(p){ return p.life > 0; });
+      for (var i = 0; i < parts.length; i++) {
+        var p = parts[i];
+        p.x += p.vx; p.y += p.vy; p.vy += 0.05; p.vx *= 0.99; p.life--;
+        ctx.globalAlpha = Math.max(p.life / 60, 0);
+        ctx.fillStyle = p.color;
+        ctx.beginPath(); ctx.arc(p.x, p.y, 2.2, 0, Math.PI * 2); ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+      requestAnimationFrame(draw);
+    })();
+  }
+})();
+</script>
+</body>
+</html>
+"""
+
+
+async def activity(request: web.Request) -> web.Response:
+    return web.Response(text=ACTIVITY_HTML, content_type="text/html")
+
+
 async def main() -> None:
     app = web.Application()
     app.router.add_get("/health", health)
+    app.router.add_get("/activity", activity)
     app.router.add_get("/messages", get_messages)
     app.router.add_post("/send", send_message)
     app.router.add_get("/channels", list_channels)
