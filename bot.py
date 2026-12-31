@@ -23,6 +23,9 @@
 import asyncio
 import os
 import shutil
+import socket
+import struct
+import subprocess
 import tempfile
 import time
 from collections import OrderedDict
@@ -277,6 +280,87 @@ async def voice_say(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, "text": text})
 
 
+def _udp_probe(host: str, port: int, payload: bytes, timeout: float = 3.0) -> dict:
+    """UDP パケットを送って応答が返るか確認する (ボイス経路の切り分け用)。"""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.settimeout(timeout)
+    try:
+        ip = socket.gethostbyname(host)
+        sock.sendto(payload, (ip, port))
+        data, addr = sock.recvfrom(2048)
+        return {"ok": True, "ip": ip, "port": port, "reply_bytes": len(data), "from": str(addr)}
+    except Exception as exc:
+        return {"ok": False, "host": host, "port": port, "error": f"{type(exc).__name__}: {exc}"}
+    finally:
+        sock.close()
+
+
+async def voice_debug(request: web.Request) -> web.Response:
+    """ボイスが聞こえない問題の切り分け用診断 (要 X-Relay-Key)。"""
+    if not authorized(request):
+        return unauthorized()
+    info: dict = {}
+    # ffmpeg と libopus エンコーダの有無
+    exe = ffmpeg_executable()
+    info["ffmpeg"] = exe
+    try:
+        out = subprocess.run(
+            [exe, "-hide_banner", "-encoders"], capture_output=True, text=True, timeout=15
+        ).stdout
+        info["ffmpeg_libopus_encoder"] = "libopus" in out
+    except Exception as exc:
+        info["ffmpeg_libopus_encoder"] = f"error: {exc}"
+    try:
+        info["discord_opus_loaded"] = discord.opus.is_loaded()
+    except Exception as exc:
+        info["discord_opus_loaded"] = f"error: {exc}"
+    # TTS 生成確認
+    try:
+        path = await synthesize("テストです。")
+        info["tts_bytes"] = os.path.getsize(path)
+        os.unlink(path)
+    except Exception as exc:
+        info["tts_error"] = str(exc)
+    # 一般的な UDP 疎通 (DNS クエリを 1.1.1.1:53 へ)
+    dns_query = struct.pack(">HHHHHH", 0x1234, 0x0100, 1, 0, 0, 0) + b"\x07example\x03com\x00" + struct.pack(">HH", 1, 1)
+    info["udp_dns_1_1_1_1"] = await asyncio.to_thread(_udp_probe, "1.1.1.1", 53, dns_query)
+    # ボイス接続状態
+    vc = client.voice_clients[0] if client.voice_clients else None
+    if vc is None:
+        info["voice"] = None
+    else:
+        me = vc.guild.me
+        vs = me.voice
+        perms = vc.channel.permissions_for(me)
+        conn = getattr(vc, "_connection", None)
+        info["voice"] = {
+            "channel_id": str(vc.channel.id),
+            "channel": vc.channel.name,
+            "connected": vc.is_connected(),
+            "playing": vc.is_playing(),
+            "endpoint": getattr(vc, "endpoint", None),
+            "average_latency": getattr(vc, "average_latency", None),
+            "server_mute": vs.mute if vs else None,
+            "server_deaf": vs.deaf if vs else None,
+            "self_mute": vs.self_mute if vs else None,
+            "self_deaf": vs.self_deaf if vs else None,
+            "suppress": vs.suppress if vs else None,
+            "perm_connect": perms.connect,
+            "perm_speak": perms.speak,
+            "conn_ip": getattr(conn, "ip", None),
+            "conn_port": getattr(conn, "port", None),
+        }
+        # Discord ボイスサーバーへの IP discovery (UDP) が返るか
+        ip = getattr(conn, "ip", None)
+        port = getattr(conn, "port", None)
+        if ip and port:
+            packet = struct.pack(">HHI", 0x1, 70, 0) + b"\x00" * 66
+            info["udp_voice_discovery"] = await asyncio.to_thread(
+                _udp_probe, ip, int(port), packet
+            )
+    return web.json_response({"ok": True, "debug": info})
+
+
 async def voice_leave(request: web.Request) -> web.Response:
     if not authorized(request):
         return unauthorized()
@@ -480,6 +564,7 @@ async def main() -> None:
     app.router.add_post("/voice/join", voice_join)
     app.router.add_post("/voice/say", voice_say)
     app.router.add_post("/voice/leave", voice_leave)
+    app.router.add_get("/voice/debug", voice_debug)
     app.router.add_post("/voice/countdown", voice_countdown)
     runner = web.AppRunner(app)
     await runner.setup()
